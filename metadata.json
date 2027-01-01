@@ -1,6 +1,0 @@
-{
-  "name": "Smart Attendance",
-  "description": "Dynamic QR code classroom attendance tracker with role-based teacher and student dashboards, live expiry timers, camera scanning, and Firestore reports.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
