@@ -1,0 +1,237 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Primitives ---
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isAdmin() {
+      return isSignedIn() && (
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) ||
+        (
+          request.auth.token.email == '727724euai187@skcet.ac.in' &&
+          request.auth.token.email_verified == true
+        )
+      );
+    }
+
+    function isTeacher() {
+      return isSignedIn() &&
+        exists(/databases/$(database)/documents/users/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'teacher';
+    }
+
+    // --- Validation Blueprints ---
+    function isValidUser(data) {
+      return data.keys().hasAll(['userId', 'name', 'email', 'studentId', 'role', 'createdAt']) &&
+        data.keys().hasOnly(['userId', 'name', 'email', 'studentId', 'role', 'createdAt']) &&
+        isValidId(data.userId) &&
+        data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
+        data.email is string && data.email.size() >= 5 && data.email.size() <= 160 &&
+        data.studentId is string && data.studentId.size() <= 40 &&
+        data.role in ['student', 'teacher', 'admin'] &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidClass(data) {
+      return data.keys().hasAll(['classId', 'className', 'subjectName', 'teacherId', 'createdAt']) &&
+        data.keys().hasOnly(['classId', 'className', 'subjectName', 'classDetails', 'teacherId', 'createdAt']) &&
+        isValidId(data.classId) &&
+        data.className is string && data.className.size() >= 2 && data.className.size() <= 100 &&
+        data.subjectName is string && data.subjectName.size() >= 2 && data.subjectName.size() <= 120 &&
+        (!('classDetails' in data) || (data.classDetails is string && data.classDetails.size() <= 200)) &&
+        isValidId(data.teacherId) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidSession(data) {
+      return data.keys().hasAll(['sessionId', 'classId', 'teacherId', 'tokenHash', 'createdAt', 'expiresAt', 'active']) &&
+        data.keys().hasOnly(['sessionId', 'classId', 'teacherId', 'tokenHash', 'createdAt', 'expiresAt', 'active']) &&
+        isValidId(data.sessionId) &&
+        isValidId(data.classId) &&
+        isValidId(data.teacherId) &&
+        data.tokenHash is string && data.tokenHash.size() >= 32 && data.tokenHash.size() <= 128 &&
+        data.createdAt is timestamp &&
+        data.expiresAt is timestamp &&
+        data.active is bool;
+    }
+
+    function isValidTeacherInvite(data) {
+      return data.keys().hasAll(['code', 'active']) &&
+        data.keys().hasOnly(['code', 'active', 'remainingUses']) &&
+        data.code is string && data.code.size() >= 6 && data.code.size() <= 64 &&
+        data.code.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.active is bool &&
+        (!('remainingUses' in data) || data.remainingUses is int);
+    }
+
+    // --- Collection 1: users ---
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isSignedIn() && (existing().userId == request.auth.uid || isAdmin());
+
+      // Public registration strictly permits role == 'student' only
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUser(incoming()) &&
+        incoming().userId == request.auth.uid &&
+        incoming().role == 'student' &&
+        incoming().createdAt == request.time;
+
+      allow update: if isSignedIn() &&
+        isValidId(userId) &&
+        isValidUser(incoming()) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt && (
+          (
+            isOwner(userId) &&
+            incoming().email == existing().email &&
+            incoming().studentId == existing().studentId &&
+            incoming().role == existing().role &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name'])
+          ) ||
+          (
+            isAdmin() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['name', 'studentId', 'role'])
+          )
+        );
+
+      allow delete: if isValidId(userId) && isAdmin();
+    }
+
+    // --- Collection 2: classes ---
+    match /classes/{classId} {
+      allow get: if isSignedIn() && isValidId(classId);
+      allow list: if isSignedIn() && (existing().teacherId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() &&
+        isValidId(classId) &&
+        isValidClass(incoming()) &&
+        incoming().classId == classId &&
+        incoming().teacherId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        (isTeacher() || isAdmin());
+
+      allow update: if isSignedIn() &&
+        isValidId(classId) &&
+        isValidClass(incoming()) &&
+        incoming().classId == existing().classId &&
+        incoming().teacherId == existing().teacherId &&
+        incoming().createdAt == existing().createdAt && (
+          (
+            existing().teacherId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['className', 'subjectName', 'classDetails'])
+          ) ||
+          isAdmin()
+        );
+
+      allow delete: if isSignedIn() &&
+        isValidId(classId) &&
+        (existing().teacherId == request.auth.uid || isAdmin());
+    }
+
+    // --- Collection 3: sessions ---
+    match /sessions/{sessionId} {
+      // Only the owning teacher or admin may read session documents containing tokenHash
+      allow get: if isSignedIn() &&
+        isValidId(sessionId) &&
+        (existing().teacherId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() &&
+        (existing().teacherId == request.auth.uid || isAdmin());
+
+      allow create: if isSignedIn() &&
+        isValidId(sessionId) &&
+        isValidSession(incoming()) &&
+        incoming().sessionId == sessionId &&
+        incoming().teacherId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().active == true &&
+        (isTeacher() || isAdmin()) &&
+        exists(/databases/$(database)/documents/classes/$(incoming().classId)) &&
+        get(/databases/$(database)/documents/classes/$(incoming().classId)).data.teacherId == request.auth.uid;
+
+      // Terminal state lock: once active == false, a session cannot be modified by teachers
+      allow update: if isSignedIn() &&
+        isValidId(sessionId) &&
+        isValidSession(incoming()) &&
+        incoming().sessionId == existing().sessionId &&
+        incoming().classId == existing().classId &&
+        incoming().teacherId == existing().teacherId &&
+        incoming().tokenHash == existing().tokenHash &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().expiresAt == existing().expiresAt && (
+          (
+            existing().teacherId == request.auth.uid &&
+            existing().active == true &&
+            incoming().active == false &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['active'])
+          ) ||
+          isAdmin()
+        );
+
+      allow delete: if isSignedIn() &&
+        isValidId(sessionId) &&
+        (existing().teacherId == request.auth.uid || isAdmin());
+    }
+
+    // --- Collection 4: attendance ---
+    match /attendance/{attendanceId} {
+      // Students read their own attendance; teachers read attendance for their classes
+      allow get: if isSignedIn() &&
+        isValidId(attendanceId) && (
+          existing().studentUid == request.auth.uid ||
+          existing().teacherId == request.auth.uid ||
+          isAdmin()
+        );
+      allow list: if isSignedIn() && (
+        existing().studentUid == request.auth.uid ||
+        existing().teacherId == request.auth.uid ||
+        isAdmin()
+      );
+
+      // Attendance writes are exclusively performed server-side by Cloud Functions
+      allow create, update, delete: if false;
+    }
+
+    // --- Trusted Admins Collection ---
+    match /admins/{adminId} {
+      allow get: if isValidId(adminId) && (isOwner(adminId) || isAdmin());
+      allow list: if isAdmin();
+      allow write: if false;
+    }
+
+    // --- Admin-Issued Teacher Invite Codes ---
+    match /teacherInvites/{inviteCode} {
+      allow get, list: if isAdmin();
+      allow create, update: if isValidId(inviteCode) &&
+        isAdmin() &&
+        isValidTeacherInvite(incoming()) &&
+        incoming().code == inviteCode;
+      allow delete: if isValidId(inviteCode) && isAdmin();
+    }
+  }
+}

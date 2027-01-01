@@ -1,0 +1,18 @@
+{
+  "firestore": {
+    "database": "ai-studio-smartattendanceq-e6f7f541-a0d4-4206-8535-5279734d1b65",
+    "rules": "firestore.rules"
+  },
+  "functions": [
+    {
+      "source": "functions",
+      "codebase": "default",
+      "ignore": [
+        "node_modules",
+        ".git",
+        "firebase-debug.log",
+        "firebase-debug.*.log"
+      ]
+    }
+  ]
+}
